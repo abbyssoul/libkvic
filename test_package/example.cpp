@@ -25,7 +25,12 @@ int main() {
 	}
 
 	auto const config = *maybeConfig;
-	auto const name = config.get("name");
+	kvic::Entry slots[2];
+	auto const	index = config.index(slots);
+	if (!index) {
+		return EXIT_FAILURE;
+	}
+	auto const name	   = (*index).get("name");
 	auto const version = config.getAs<Solace::uint32>("version");
 
 	return (name.isSome() && *name == Solace::StringView{"libkvic"} && version.isOk() && *version == 1)

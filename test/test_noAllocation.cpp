@@ -22,8 +22,9 @@
 #include <cstring>  // strlen
 #include <new>
 
-#include <fcntl.h>
+#if KVIC_HAS_POSIX
 #include <unistd.h>
+#endif
 
 
 using namespace kvic;
@@ -88,6 +89,21 @@ TEST(NoAllocation, parsingAndLookupsDoNotAllocate) {
 	EXPECT_EQ(before, allocationCount);
 }
 
+TEST(NoAllocation, indexAndStrictValidationDoNotAllocate) {
+	Entry	   slots[4];
+	auto const before = allocationCount;
+	auto const parsed = parseConfig(ConfigText);
+	ASSERT_TRUE(parsed.isOk());
+	auto const index = (*parsed).index(slots);
+	ASSERT_TRUE(index.isOk());
+	EXPECT_EQ(Solace::StringView{"again"}, (*index).get("name"));
+	auto const strict = parseConfigDetailed(ConfigText, Syntax{":", "\n", ";", Validation::Strict});
+	EXPECT_TRUE(strict.isError());
+	EXPECT_EQ(before, allocationCount);
+}
+
+
+#if KVIC_HAS_POSIX
 TEST(NoAllocation, readingFilesDoesNotAllocate) {
 	char path[] = "/tmp/kvic_noalloc_XXXXXX";
 	auto const fd = mkstemp(path);
@@ -117,3 +133,4 @@ TEST(NoAllocation, readingFilesDoesNotAllocate) {
 	close(fds[0]);
 	std::remove(path);
 }
+#endif  // KVIC_HAS_POSIX

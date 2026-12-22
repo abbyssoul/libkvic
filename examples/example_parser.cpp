@@ -16,85 +16,68 @@
 
 #include <kvic/kvic.hpp>
 
-#include <solace/stringView.hpp>
 #include <solace/output_utils.hpp>
 
-#include <iostream>
-#include <fstream>
-#include <iomanip>
+#include <cstdlib>
 #include <getopt.h>
+#include <iostream>
 
 
-using namespace Solace;
-using namespace kvic;
-
-const auto kDefaultConfigName = StringView{"config.cfg"};
-
-
-/// Print application usage
-int usage(const char* progname) {
-	std::cout << "Usage: " << progname
-			  << "[-f <filename>] "
-			  << "[-h] "
-			  << " [KEY]..."
-			  << std::endl;
-
-	std::cout << "Read config-file and print value of a given key\n\n"
-			  << "Options: \n"
-			  << " -f <FILENAME> - config file name [Default: " << kDefaultConfigName << "]\n"
-			  << " -h - Display help and exit\n"
-			  << std::endl;
-
-	return EXIT_SUCCESS;
-}
-
-
-/**
- * A simple example of reading key-value separated config file using kvic library
- */
-int main(int argc, char* const* argv) {
-	StringView configName;
-
-	int c;
-	while ((c = getopt(argc, argv, "f:h")) != -1)
-		switch (c) {
-		case 'f': {
-			configName = optarg;
-		} break;
-		case 'h':
-			return usage(argv[0]);
-		default:
+int
+main(int argc, char* argv[]) {
+	auto name = Solace::StringView{"config.cfg"};
+	for (;;) {
+		auto const option = getopt(argc, argv, "f:h");
+		if (option == -1) {
+			break;
+		}
+		if (option == 'h') {
+			std::cout << "Usage: " << argv[0] << " [-f FILE] [KEY]...\nDefault file: config.cfg\n";
+			return EXIT_SUCCESS;
+		}
+		if (option != 'f') {
 			return EXIT_FAILURE;
+		}
+		auto const path = Solace::makeStringView(optarg);
+		if (!path) {
+			std::cerr << "File name is too long\n";
+			return EXIT_FAILURE;
+		}
+		name = *path;
 	}
 
-	if (!configName) {
-		return usage(argv[0]);
-	}
-
-	auto result = parseConfigFile(configName);
-	if (!result) {
-		std::cerr << "Failed to parse config-file: " << std::quoted(configName.data())  << '\n'
-				  << result.getError()
-				  << std::endl;
+	auto const file = kvic::parseConfigFileDetailed(name);
+	if (!file) {
+		auto const& error = file.getError();
+		std::cerr << name;
+		if (error.position) {
+			std::cerr << " at record " << (*error.position).recordIndex + 1 << ", byte "
+					  << (*error.position).byteOffset;
+		}
+		std::cerr << ": " << error.cause << '\n';
 		return EXIT_FAILURE;
 	}
 
-	auto const& config = *result;
-	if (optind < argc) {
-		for (int i = optind; i < argc; ++i) {
-			auto key = StringView(argv[i]);
-			if (auto maybeValue = config.get(key)) {
-				std::cout << key << ": " <<  *maybeValue << std::endl;
-			} else {
-				std::cerr << configName << ": no key " << std::quoted(key.data()) <<  std::endl;
-			}
-		}
-	} else {
-		for (auto const& entry : config) {
-			std::cout << entry.key << ": " << entry.value << std::endl;
+	if (optind == argc) {
+		for (auto const entry : *file) {
+			std::cout << entry.key << ": " << entry.value << '\n';
 		}
 	}
 
+	auto status = EXIT_SUCCESS;
+	for (auto i = optind; i < argc; ++i) {
+		auto const key = Solace::makeStringView(argv[i]);
+		if (!key) {
+			std::cerr << "Key is too long\n";
+			return EXIT_FAILURE;
+		}
+		if (auto const value = (*file).get(*key)) {
+			std::cout << *key << ": " << *value << '\n';
+		} else {
+			std::cerr << name << ": no key " << *key << '\n';
+			status = EXIT_FAILURE;
+		}
+	}
 
-	return EXIT_SUCCESS;
+	return status;
 }

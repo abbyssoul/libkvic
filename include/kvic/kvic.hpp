@@ -14,12 +14,12 @@
 *  limitations under the License.
 */
 #pragma once
-#pragma once
 #ifndef KVIC_KVIC_HPP
 #define KVIC_KVIC_HPP
 
 #include <textparse/parse.hpp>
 
+#include <solace/arrayView.hpp>
 #include <solace/atom.hpp>
 #include <solace/error.hpp>
 #include <solace/memoryResource.hpp>
@@ -30,7 +30,7 @@
 #include <solace/utils.hpp>  // mv
 
 #include <cstddef>  // ptrdiff_t
-#include <iterator>  // forward_iterator_tag
+#include <iterator>	 // input_iterator_tag
 
 
 /**
@@ -61,14 +61,32 @@ template<typename T>
 using Result = Solace::Result<T, Error>;
 
 
+/// Zero-based physical record number (including blank records) and byte offset of its start.
+struct RecordPosition {
+	Solace::uint32 recordIndex;
+	Solace::uint32 byteOffset;
+};
+
+/// I/O failures have no record position.
+struct Diagnostic {
+	Error							 cause;
+	Solace::Optional<RecordPosition> position;
+};
+
+template <typename T>
+using DetailedResult = Solace::Result<T, Diagnostic>;
+
 /// Category of the errors that kvic reports.
 inline constexpr Solace::AtomValue ErrorCategory = Solace::atom("kvic");
 
 /// Why a config could not be parsed or a value not found.
 enum class ConfigError : int {
 	MissingSeparator = 1,  ///< A record has no key-value separator.
-	NoSuchKey,  ///< The config has no record for the key.
-	BufferTooSmall,  ///< A stream does not fit into the buffer provided to read it.
+	NoSuchKey,			   ///< The config has no record for the key.
+	BufferTooSmall,		   ///< A stream does not fit into the buffer provided to read it.
+	EmptyKey,			   ///< A strict config contains an empty key.
+	DuplicateKey,		   ///< A strict config repeats a key.
+	IndexFull,			   ///< More distinct keys than index slots.
 };
 
 /// Make an error of the kvic category.
@@ -81,11 +99,20 @@ inline constexpr Solace::StringLiteral DefaultRecordSeparator{"\n"};
 inline constexpr Solace::StringLiteral DefaultCommentSeparator{";"};
 
 
-/// Separators of a config format. An empty comment separator disables comments.
+enum class Validation {
+	Permissive,	 ///< Skip empty keys and use the last value of each key.
+	Strict,		 ///< Reject empty and duplicate keys.
+};
+
+/// Separator bytes are borrowed and must stay unchanged. An empty comment separator disables comments.
 struct Syntax {
 	Solace::StringView keyValueSeparator{DefaultKeyValueSeparator};
 	Solace::StringView recordsSeparator{DefaultRecordSeparator};
 	Solace::StringView commentLineSeparator{DefaultCommentSeparator};
+	Validation		   validation{Validation::Permissive};
+
+	/// Copy transient separators into disjoint caller storage. Keep that storage alive like the config text.
+	[[nodiscard]] Result<Syntax> copyTo(Solace::MutableMemoryView storage) const noexcept;
 };
 
 
@@ -96,27 +123,45 @@ struct Entry {
 };
 
 
+/// A lookup table borrowing both the config text and caller-owned slots.
+class ConfigIndex {
+public:
+	[[nodiscard]] Solace::Optional<Solace::StringView> get(Solace::StringView key) const noexcept;
+
+private:
+	friend class Config;
+	explicit ConfigIndex(Solace::ArrayView<Entry> slots) noexcept
+		: _slots{slots} {}
+
+	Solace::ArrayView<Entry> _slots;
+};
+
+
 /**
  * A validated config: a view of its text. It is trivially copyable and owns nothing.
  * Records with an empty key are skipped. When a key repeats, the last record wins.
  */
 class Config {
 public:
-
-	/// Forward iterator over the records of a config, in order, comments and empty records skipped.
+	/// Input iterator returning independent entry values in record order.
 	class Iterator {
 	public:
-		using iterator_category = std::forward_iterator_tag;
+		using iterator_category = std::input_iterator_tag;
 		using value_type = Entry;
 		using difference_type = std::ptrdiff_t;
-		using pointer = Entry const*;
-		using reference = Entry const&;
+		using reference			= Entry;
+
+		struct ArrowProxy {
+			Entry		 entry;
+			Entry const* operator->() const noexcept { return &entry; }
+		};
+		using pointer = ArrowProxy;
 
 		constexpr Iterator() noexcept = default;
 		Iterator(Solace::StringView text, Syntax syntax) noexcept;
 
 		reference operator* () const noexcept { return _entry; }
-		pointer operator-> () const noexcept { return &_entry; }
+		pointer	  operator->() const noexcept { return ArrowProxy{_entry}; }
 
 		Iterator& operator++ () noexcept;
 		Iterator operator++ (int) noexcept {  // NOLINT(readability/casting): postfix increment
@@ -150,10 +195,17 @@ public:
 
 	/// Number of records, the repeated keys included.
 	[[nodiscard]]
-	Solace::uint32 size() const noexcept;
+	constexpr Solace::uint32 size() const noexcept {
+		return _size;
+	}
+
+	/// Build a last-wins lookup table. Slots are scratch space until success and must then remain unchanged.
+	[[nodiscard]] Result<ConfigIndex> index(Solace::ArrayView<Entry> slots) const noexcept;
 
 	[[nodiscard]]
-	bool empty() const noexcept { return begin() == end(); }
+	constexpr bool empty() const noexcept {
+		return _size == 0;
+	}
 
 	[[nodiscard]]
 	bool has(Solace::StringView key) const noexcept { return get(key).isSome(); }
@@ -178,17 +230,37 @@ public:
 	}
 
 private:
-	friend Result<Config> parseConfig(Solace::StringView text, Syntax syntax) noexcept;
+	friend DetailedResult<Config> parseConfigDetailed(Solace::StringView text, Syntax syntax) noexcept;
 
-	constexpr Config(Solace::StringView text, Syntax syntax) noexcept
+	constexpr Config(Solace::StringView text, Syntax syntax, Solace::uint32 size) noexcept
 		: _text{text}
 		, _syntax{syntax}
-	{}
+		, _size{size} {}
 
 	Solace::StringView _text;
 	Syntax _syntax;
+	Solace::uint32	   _size{0};
 };
 
+
+/// Validate immutable text and report the failing physical record and byte offset.
+[[nodiscard]] DetailedResult<Config> parseConfigDetailed(Solace::StringView text, Syntax syntax = {}) noexcept;
+
+/// Check the native input length before constructing a StringView.
+[[nodiscard]] DetailedResult<Config> parseConfigDetailed(char const* text, Syntax syntax = {}) noexcept;
+[[nodiscard]] DetailedResult<Config> parseConfigDetailed(Solace::MemoryView text, Syntax syntax = {}) noexcept;
+
+/// Compact form returning only the cause on failure.
+[[nodiscard]] Result<Config> parseConfig(Solace::StringView text, Syntax syntax = {}) noexcept;
+
+
+[[nodiscard]] Result<Config> parseConfig(char const* text, Syntax syntax = {}) noexcept;
+[[nodiscard]] Result<Config> parseConfig(Solace::MemoryView text, Syntax syntax = {}) noexcept;
+
+#if defined(_WIN32) || defined(KVIC_NO_POSIX)
+#define KVIC_HAS_POSIX 0
+#else
+#define KVIC_HAS_POSIX 1
 
 /**
  * A config mapped from a file. It owns the mapping that its config views. Move-only.
@@ -199,6 +271,19 @@ public:
 		: _mapping{Solace::mv(mapping)}
 		, _config{config}
 	{}
+
+	ConfigFile(ConfigFile&& other) noexcept
+		: _mapping{Solace::mv(other._mapping)}
+		, _config{Solace::exchange(other._config, Config{})} {}
+
+	ConfigFile& operator= (ConfigFile&& other) noexcept {
+		if (this != &other) {
+			// MemoryResource assignment swaps. Move through a temporary to release our old mapping here.
+			_mapping = Solace::MemoryResource{Solace::mv(other._mapping)};
+			_config	 = Solace::exchange(other._config, Config{});
+		}
+		return *this;
+	}
 
 	/// The config. It views this file's mapping, so it must not outlive this object.
 	Config const& config() const& noexcept { return _config; }
@@ -223,17 +308,20 @@ private:
 };
 
 
-/**
- * Validate a config text.
- * @return A config viewing the text, or ConfigError::MissingSeparator if a record has no key-value separator.
- */
-[[nodiscard]]
-Result<Config> parseConfig(Solace::StringView text, Syntax syntax = Syntax{}) noexcept;
+/// Preserve parser diagnostics when mapping a file or reading a stream.
+[[nodiscard]] DetailedResult<ConfigFile> parseConfigFileDetailed(Solace::StringView fileName,
+																 Syntax				syntax = {}) noexcept;
+[[nodiscard]] DetailedResult<ConfigFile> parseConfigFileDetailed(int fd, Syntax syntax = {}) noexcept;
+[[nodiscard]] DetailedResult<Config>	 readConfigDetailed(int fd, Solace::MutableMemoryView buffer,
+															Syntax syntax = {}) noexcept;
 
-
-/// Map a regular file into memory and parse it. The name need not be NUL-terminated.
+/// Map an immutable regular file. The nonempty name must not contain NUL. Replace files by rename.
 [[nodiscard]]
 Result<ConfigFile> parseConfigFile(Solace::StringView fileName, Syntax syntax = Syntax{}) noexcept;
+
+/// Check a NUL-terminated path before constructing a StringView.
+[[nodiscard]] DetailedResult<ConfigFile> parseConfigFileDetailed(char const* fileName, Syntax syntax = {}) noexcept;
+[[nodiscard]] Result<ConfigFile>		 parseConfigFile(char const* fileName, Syntax syntax = {}) noexcept;
 
 /// Map an open regular file into memory and parse it. The descriptor may be closed afterwards.
 [[nodiscard]]
@@ -242,11 +330,14 @@ Result<ConfigFile> parseConfigFile(int fd, Syntax syntax = Syntax{}) noexcept;
 
 /**
  * Read a stream, such as a pipe, to its end into a caller-provided buffer, and parse what was read.
- * The config views the buffer, so the buffer must outlive it.
+ * Keep the buffer unchanged and alive. Overflow consumes one probe byte beyond the usable capacity
+ * (the smaller of the buffer size and 65,535). An exact fit requires EOF.
  * @return The config, ConfigError::BufferTooSmall if the stream does not fit into the buffer, or a read error.
  */
 [[nodiscard]]
 Result<Config> readConfig(int fd, Solace::MutableMemoryView buffer, Syntax syntax = Syntax{}) noexcept;
 
-}  // namespace kvic
+#endif  // KVIC_HAS_POSIX
+
+}  // End of namespace kvic
 #endif  // KVIC_KVIC_HPP

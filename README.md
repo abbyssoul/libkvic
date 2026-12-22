@@ -9,177 +9,130 @@
 [license-shield]: https://img.shields.io/badge/License-Apache%202.0-blue.svg
 [license-link]: https://opensource.org/licenses/Apache-2.0
 
-A key-value config parser for modern C++ that never allocates memory.
+libkvic validates small, read-only key-value configurations in place. It uses C++17 and allocates no
+heap memory. A `Config` borrows the input. Each `Entry` contains two views into those same bytes.
+[libsolace](https://github.com/abbyssoul/libsolace) supplies the views and result types.
+KVIC and [libclime](https://github.com/abbyssoul/libclime) share
+[libtextparse](https://github.com/abbyssoul/libtextparse) for conversions. KVIC has no dependency on Clime.
 
-libkvic extends [libclime](https://github.com/abbyssoul/libclime)'s non-allocating parsing to configuration
-files. A config is a sequence of records, one `key: value` pair each, in the spirit of RFC 822 headers or Linux's
-`/proc/cpuinfo`:
+## Read a setting
 
-```
-; A comment runs to the end of its record.
-name: kvic
-threads: 4  ; and may follow a value
-```
-
-- **Parsed in place.** `parseConfig()` validates a text and returns a `Config`: a trivially copyable view of it.
-  Keys and values are `StringView`s into that text, so nothing is copied. A caller who needs a value to outlive
-  the text makes an owned copy of it explicitly.
-- **No index.** Lookups scan the text, so they cost time proportional to its size and no memory. When a key
-  repeats, the last record wins. A `Config` is also a range of `Entry{key, value}` records, in order.
-- **Typed values.** `getAs<T>(key)` converts a value with [libtextparse](https://github.com/abbyssoul/libtextparse):
-  numbers, booleans (`true/false/yes/no/on/off/1/0`), and the whole value must match.
-- **Files and streams.** `parseConfigFile()` maps a regular file into memory; the returned `ConfigFile` owns
-  the mapping. A stream, such as a pipe, is read with `readConfig()` into a buffer the caller provides.
-- **Custom syntax.** `Syntax` sets the key-value, record and comment separators, for example `=`, `\n` and `#`.
-- **Errors are values.** A record without a key-value separator, a missing key or a value of the wrong type is
-  reported as an `Error`.
-
-# Usage
+Save this as `example.cpp`. It prints `4` and exits successfully.
 
 ```cpp
 #include <kvic/kvic.hpp>
 
-auto maybeConfig = kvic::parseConfigFile(StringView{"service.cfg"});
-if (!maybeConfig) {
-	std::cerr << maybeConfig.getError() << '\n';
-	return EXIT_FAILURE;
+#include <cstdlib>
+#include <iostream>
+
+int
+main() {
+    auto const parsed = kvic::parseConfig("; service\nthreads: 2\nthreads: 4 ; per worker\n");
+    if (!parsed) {
+        return EXIT_FAILURE;
+    }
+
+    auto const threads = (*parsed).getAs<Solace::uint32>("threads");
+    if (!threads) {
+        return EXIT_FAILURE;
+    }
+    std::cout << *threads << '\n';
+    return EXIT_SUCCESS;
 }
-
-auto const& config = *maybeConfig;
-auto const name = config.get("name");                        // Optional<StringView>, a view into the file
-auto const threads = config.getAs<Solace::uint32>("threads");  // Result<uint32, Error>
-
-for (auto const& entry : config) {
-	std::cout << entry.key << " = " << entry.value << '\n';
-}
 ```
 
-To read a stream without allocating, provide the buffer:
+`get(key)` returns an optional text view. `getAs<T>(key)` returns a result and distinguishes
+`ConfigError::NoSuchKey` from conversion failures. Numbers and booleans must consume the entire value.
 
-```cpp
-char buffer[16 * 1024];
-auto maybeConfig = kvic::readConfig(STDIN_FILENO, Solace::wrapMemory(buffer));
+## Grammar and diagnostics
+
+- The first `:` separates a key from its value. Newlines separate records. Surrounding whitespace is
+  trimmed and empty values are valid. A nonblank record without a separator fails validation.
+- The first `;` anywhere in a record starts a comment, even inside a value. There is no quoting,
+  escaping, nesting or expression evaluation. Use `kvic::Syntax{"=", "\n", ""}` for equals signs
+  and literal semicolons. Separators may contain multiple bytes.
+- By default, blank records, comments and empty keys are skipped. Keys are case-sensitive. Repeated
+  keys remain visible during iteration and the last value wins on lookup.
+- Use `kvic::Syntax{":", "\n", ";", kvic::Validation::Strict}` to reject empty and duplicate keys.
+  Strict validation checks earlier records for duplicates and can take quadratic time. It needs no scratch space.
+- `parseConfigDetailed`, `parseConfigFileDetailed` and `readConfigDetailed` return the original error in
+  `cause`. For syntax errors, `position` holds the zero-based physical `recordIndex`, including blanks and
+  comments, and the zero-based `byteOffset` of that record's start. I/O and size errors have no record position.
+
+## Lookup cost and lifetimes
+
+Validation counts records, so `size()` and `empty()` are constant time. Normal lookups scan the text.
+For many lookups, declare `kvic::Entry slots[64]{};` and call `auto const index = config.index(slots);`.
+After checking the result, use `(*index).get("threads")`. Building the table traverses the config once.
+Lookup probes consecutive slots on collisions. Leave spare slots for faster misses. Each distinct key
+needs one slot and later occurrences update it. Insufficient space returns `ConfigError::IndexFull`.
+Treat the slots as scratch space on failure and keep them unchanged while using a successful index.
+
+An input iterator returns an `Entry` by value. Advancing the iterator leaves previously returned entries intact.
+The arrow proxy lasts through the expression. Keep the underlying text readable and unchanged while using any
+config, iterator, index, entry or value. Copy values explicitly to keep them longer.
+
+Custom separator bytes are also borrowed by the config and its iterators. String literals are safe.
+For temporary separators, first call `syntax.copyTo(Solace::wrapMemory(storage))` with disjoint caller-owned
+storage large enough for the combined separator lengths. Check the result and use the returned syntax.
+Keep that storage unchanged as long as the config and iterators use it.
+
+## Files and streams
+
+Each input is limited to **65,535 bytes** by `Solace::StringView`. Pass a C string or counted
+`Solace::MemoryView` directly to `parseConfig` to check the length before narrowing.
+
+On POSIX, `kvic::parseConfigFile("service.cfg")` maps an immutable regular file. A counted path may omit its
+terminator and must be nonempty and free of NUL bytes. Keep the returned `ConfigFile` alive. Moving it transfers
+the mapping and leaves an empty source. The file descriptor overload leaves ownership of the descriptor with
+the caller. A zero-length file yields an empty config.
+
+Replace mapped files by renaming a new file over the old path. Modifying or truncating a mapped file can
+invalidate views or fault the process. For mutable files, pipes or virtual files reporting size zero, supply
+a buffer such as `char buffer[4096];` and call `kvic::readConfig(fd, Solace::wrapMemory(buffer))`.
+This reads from the current offset to EOF. At the smaller of buffer capacity and 65,535 bytes the reader
+probes for EOF. An exact fit succeeds. On overflow, `BufferTooSmall` means one extra byte was consumed and
+discarded. Rewind or reopen a seekable input before retrying.
+
+## Build and test
+
+Use Git, CMake, Ninja, Make, a C++17 or newer compiler and Conan 2. Run `conan profile detect` once
+if you have no default profile.
+
+```sh
+bash ci/export-deps.sh
+./configure
+make test examples
+build/Release/bin/example_parser -f example.cfg this
+# this: 321
+conan create . --build=missing
+conan inspect . --format=json
 ```
 
-See [examples](examples/) for a program that prints keys of a config file.
+The dependency script pins libsolace 0.5.1 and a libtextparse revision. For sibling working trees use
+`DEPS_SOURCE=.. bash ci/export-deps.sh` after each change. Make refreshes the Conan graph before building.
+Use `make test CPPSTD=20` or `CPPSTD=23` to change language mode. `make codecheck` uses cpplint 1.6.1
+and Cppcheck 2.23.0. `make doc` uses Doxygen.
 
+The portable parser can be built with `-DKVIC_WITH_POSIX=OFF`. On Windows only the portable parser
+is enabled and support is experimental. Check `KVIC_HAS_POSIX` before using the mapping and stream APIs.
 
-## Consuming library with conan
-The library is built with [Conan 2](https://conan.io/). It is not on ConanCenter yet: export the recipe
-with `conan export .` (after `bash ci/export-deps.sh` for its dependencies), then require it in your `conanfile.txt`:
+## Use the installed library
 
-```
-[requires]
-libkvic/0.1.0
+In a Conan recipe require `libkvic/<version>` with the version printed by `conan inspect` above,
+including any prerelease suffix. Use the CMakeDeps and CMakeToolchain generators. For a local installation
+run `./configure --enable-pkgconfig --prefix="$HOME/.local"` and `make install`. Provide installed
+packages for both dependencies on the CMake or pkg-config search path.
 
-[generators]
-CMakeDeps
-CMakeToolchain
-```
-
-and link the imported target in CMake:
 ```cmake
+cmake_minimum_required(VERSION 3.15)
+project(config_example LANGUAGES CXX)
 find_package(libkvic CONFIG REQUIRED)
-target_link_libraries(my_app PRIVATE libkvic::libkvic)
+add_executable(settings example.cpp)
+target_link_libraries(settings PRIVATE libkvic::libkvic)
 ```
 
-# Building
-Project build is managed by CMake with some make-files only to automate basic operations and drive CMake.
+For pkg-config use `pkg-config --cflags --libs --static libkvic`. CI compiles this example both ways
+after moving the installation directory.
 
-# External dependencies
-Project dependencies are managed via [Conan](https://conan.io/) package manager.
-
-The library depends on [libsolace](https://github.com/abbyssoul/libsolace) for low level data manipulation primitives.
-
-
-### Build dependancies
-- GTest - for unit test.
-
-### Tool dependencies
-In order to build this project following tools must be present in the system:
-* `git` (to check out project and it’s external modules, see dependencies section)
-* `cmake` (version 3.15 and above)
-* `conan` - [Conan](https://conan.io/) package and dependency management.
-* `doxygen` (for documentation)
-* `cppcheck` (static code analysis, latest version from git is used as part of the 'codecheck' step)
-* `cpplint` (for static code analysis in addition to cppcheck)
-* `valgrind` (for runtime code quality verification)
-
-The code builds as C++17 through C++23. [CI](.github/workflows/ci.yml) builds and tests it on Linux (x86_64 and
-arm64, GCC and Clang), macOS (arm64 and x86_64) and Windows (MSVC, experimental), like libsolace.
-To install build tools on Debian based Linux distribution:
-```shell
-sudo apt-get update -qq
-sudo apt-get install git doxygen python-pip valgrind ggcov
-sudo pip install cpplint
-```
-
-The library has one external dependency: [libsolace](https://github.com/abbyssoul/libsolace)  which is managed via conan.
-Please make sure [conan is installed](https://docs.conan.io/2/installation.html) on your system if you want to build this project.
-
-The build uses [Conan 2](https://docs.conan.io/2/installation.html). libsolace are not on ConanCenter in their
-current form, so export their recipes into the Conan cache once before the first build:
-```shell
-bash ci/export-deps.sh                 # clones the dependencies into build/deps
-DEPS_SOURCE=.. bash ci/export-deps.sh  # or uses sibling checkouts
-```
-To build and test the Conan package itself: `conan create . --build=missing`.
-
-## Building the library
-```shell
-# In the project check-out directory:
-# To build debug version with sanitizer enabled (recommended for development)
-./configure --enable-debug --enable-sanitizer
-
-# To build the library it self
-make
-
-# To build and run unit tests:
-make test
-
-# To run valgrind on test suit:
-# Note: `valgrind` doesn’t work with ./configure --enable-sanitize option
-make verify
-
-# To build API documentation using doxygen:
-make doc
-```
-
-To install locally for testing:
-```shell
-make --prefix=/user/home/<username>/test/lib install
-```
-To install system wide (as root):
-```shell
-make install
-```
-To run code quality check before submission of a patch:
-```shell
-# Verify code quality before submission
-make codecheck
-```
-
-## Building examples
-Library also has some basic usage examples that can be found in 'examples' subdirectory.
-
-To build all examples run from the based directory:
-```shell
-# Verify code quality before submission
-make examples
-```
-
-
-## Contributing changes
-This framework is work in progress and contributions are very welcomed.
-Please see  [`CONTRIBUTING.md`](CONTRIBUTING.md) for details on how to contribute to this project.
-
-Note that in order to maintain code quality a set of static code analysis tools is used as part of the build process.
-Thus all contributions must be verified by this suite of tools before PR can be accepted.
-
-
-## Licensing
-The library available under Apache License 2.0
-Please see [`LICENSE`](LICENSE) for details.
-
-## Authors
-Please see [`AUTHORS`](AUTHORS) file for the list of contributors.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [AUTHORS](AUTHORS) and [LICENSE](LICENSE).

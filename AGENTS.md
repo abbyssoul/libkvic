@@ -1,6 +1,6 @@
 # Working on libkvic
 
-libkvic extends libclime's non-allocating parsing to config files: RFC 822 style key-value records, validated in place, with keys and values as views into the caller's buffer or a mapped file.
+libkvic parses configuration files without allocating. It shares libtextparse with libclime and supports RFC 822 style key-value records, validated in place, with keys and values as views into the caller's buffer or a mapped file.
 
 Read [the C++ coding conventions](docs/coding_convention.md) before writing or reviewing C++ in this repository.
 They are [libsolace](https://github.com/abbyssoul/libsolace)'s conventions with this project's specifics.
@@ -16,10 +16,8 @@ Apply them to library code, examples and tests. Keep changes local and keep the 
   `std::move`/`std::forward`. Use libsolace views and containers rather than STL ones. Views are trivially
   copyable: pass them by value.
 - Format with `.clang-format`: tabs, 120 columns, and the return type on its own line in top-level definitions.
-- Dependencies that are not released yet (libsolace and libtextparse) must be exported to the Conan cache first:
-  `bash ci/export-deps.sh` (or `DEPS_SOURCE=.. bash ci/export-deps.sh` to use sibling checkouts).
-- `make test` runs `conan install` only when `build/<type>/CMakeCache.txt` is missing. After changing a sibling
-  dependency, export it again (`conan export .` in its checkout) and delete that file, or the build keeps the old
-  package: this hid a libkasofs fix from libapsio's tests more than once.
+- Export pinned libsolace and libtextparse recipes with `bash ci/export-deps.sh`, or use
+  `DEPS_SOURCE=.. bash ci/export-deps.sh` for sibling checkouts. Re-export after changing a sibling.
+  Run `./configure` after changing the wrapper. Each `make test` refreshes Conan and CMake configuration.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test` and `make codecheck`.

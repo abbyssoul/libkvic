@@ -37,7 +37,7 @@ class LibkvicConan(ConanFile):
     }
 
     exports_sources = (
-        "CMakeLists.txt", "LICENSE", "libkvic.pc.in",
+        "CMakeLists.txt", "LICENSE", "libkvic.pc.in", "example.cfg",
         "cmake/*", "include/*", "src/*", "test/*", "examples/*",
     )
 
@@ -88,7 +88,7 @@ class LibkvicConan(ConanFile):
         cmake_layout(self)
 
     def requirements(self):
-        self.requires("libsolace/[>0.4.1 <1, include_prerelease]", transitive_headers=True)
+        self.requires("libsolace/[>=0.5.1 <1, include_prerelease]", transitive_headers=True)
         # Config.getAs<T>() calls textparse from the public header, so consumers link it too.
         self.requires("libtextparse/[>=0.1 <1, include_prerelease]", transitive_headers=True, transitive_libs=True)
 
@@ -107,9 +107,11 @@ class LibkvicConan(ConanFile):
 
     def generate(self):
         tc = CMakeToolchain(self)
+        tc.cache_variables["KVIC_VERSION"] = str(self.version)
+        tc.variables["KVIC_VERSION"] = str(self.version)
         tc.cache_variables["PKG_CONFIG"] = False
         tc.cache_variables["KVIC_BUILD_TESTS"] = self._with_tests
-        tc.cache_variables["KVIC_BUILD_EXAMPLES"] = False
+        tc.cache_variables["KVIC_BUILD_EXAMPLES"] = self._with_tests
         tc.generate()
 
         CMakeDeps(self).generate()
@@ -135,3 +137,5 @@ class LibkvicConan(ConanFile):
         self.cpp_info.set_property("cmake_target_name", "libkvic::libkvic")
         self.cpp_info.set_property("pkg_config_name", "libkvic")
         self.cpp_info.libs = ["kvic"]
+        if self.settings.os == "Windows":
+            self.cpp_info.defines.append("KVIC_NO_POSIX")

@@ -23,7 +23,6 @@
 #include <cerrno>
 #include <climits>  // PATH_MAX
 #include <cstring>  // memcpy
-#include <limits>
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -38,7 +37,17 @@ using namespace kvic;
 namespace /* anonymous */ {
 
 /// The parser works on a StringView, so a config can not be larger than the largest StringView.
-constexpr size_t MaxConfigSize = std::numeric_limits<StringView::size_type>::max();
+constexpr size_t MaxConfigSize = StringView::MaxSize;
+
+Diagnostic
+ioError(Error error) noexcept {
+	return {error, none};
+}
+
+Error
+cause(Diagnostic error) noexcept {
+	return error.cause;
+}
 
 
 /// Unmaps a memory-mapped file when the config file that owns the mapping is destroyed.
@@ -63,10 +72,10 @@ struct FileDescriptorGuard {
 };
 
 
-kvic::Result<ConfigFile>
+DetailedResult<ConfigFile>
 parseMapping(MemoryResource&& mapping, Syntax syntax) noexcept {
 	auto const content = mapping.view();
-	auto maybeConfig = parseConfig(StringView{content}, syntax);
+	auto	   maybeConfig = parseConfigDetailed(StringView{content}, syntax);
 	if (!maybeConfig) {
 		return maybeConfig.moveError();
 	}
@@ -78,61 +87,68 @@ parseMapping(MemoryResource&& mapping, Syntax syntax) noexcept {
 }  // anonymous namespace
 
 
-auto kvic::parseConfigFile(StringView configFileName, Syntax syntax) noexcept -> Result<ConfigFile> {
+DetailedResult<ConfigFile>
+kvic::parseConfigFileDetailed(StringView configFileName, Syntax syntax) noexcept {
+	if (configFileName.empty() || configFileName.contains('\0')) {
+		return ioError(makeError(BasicError::InvalidInput, "parseConfigFile"));
+	}
+
 	// A StringView is not NUL-terminated: copy the name for open().
 	char fileName[PATH_MAX];
 	if (configFileName.size() >= sizeof(fileName)) {
-		return Error{SystemCategory, ENAMETOOLONG, "parseConfigFile"};
+		return ioError(Error{SystemCategory, ENAMETOOLONG, "parseConfigFile"});
 	}
 	memcpy(fileName, configFileName.data(), configFileName.size());
 	fileName[configFileName.size()] = 0;
 
-	auto const fd = open(fileName, O_RDONLY | O_CLOEXEC);
+	auto const fd = open(fileName, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd == -1) {
-		return makeErrno("open");
+		return ioError(makeErrno("open"));
 	}
 
 	// A mapping stays valid after its file descriptor is closed.
 	auto const guard = FileDescriptorGuard{fd};
 
-	return parseConfigFile(guard.fd, syntax);
+	return parseConfigFileDetailed(guard.fd, syntax);
 }
 
 
-auto kvic::parseConfigFile(int fd, Syntax syntax) noexcept -> Result<ConfigFile> {
+DetailedResult<ConfigFile>
+kvic::parseConfigFileDetailed(int fd, Syntax syntax) noexcept {
 	struct stat fileStats;
 	if (fstat(fd, &fileStats) != 0) {
-		return makeErrno("fstat");
+		return ioError(makeErrno("fstat"));
 	}
 
 	if (S_ISDIR(fileStats.st_mode)) {
-		return makeError(GenericError::ISDIR, "parseConfigFile");
+		return ioError(makeError(GenericError::ISDIR, "parseConfigFile"));
 	}
 
 	// Only a regular file can be mapped. Read other files, such as pipes, with readConfig().
 	if (!S_ISREG(fileStats.st_mode)) {
-		return makeError(GenericError::SPIPE, "parseConfigFile");
+		return ioError(makeError(GenericError::SPIPE, "parseConfigFile"));
+	}
+
+	if (fileStats.st_size < 0 || fileStats.st_size > static_cast<off_t>(MaxConfigSize)) {
+		return ioError(makeError(GenericError::FBIG, "parseConfigFile"));
 	}
 
 	auto const fileSize = static_cast<size_t>(fileStats.st_size);
-	if (fileSize > MaxConfigSize) {
-		return makeError(GenericError::FBIG, "parseConfigFile");
-	}
-
 	if (fileSize == 0) {
 		return parseMapping(MemoryResource{}, syntax);
 	}
 
 	auto addr = mmap(nullptr, fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
 	if (addr == MAP_FAILED) {
-		return makeErrno("mmap");
+		return ioError(makeErrno("mmap"));
 	}
 
 	return parseMapping(MemoryResource{wrapMemory(addr, fileSize), &MappedFileDisposerInstance}, syntax);
 }
 
 
-auto kvic::readConfig(int fd, MutableMemoryView buffer, Syntax syntax) noexcept -> Result<Config> {
+DetailedResult<Config>
+kvic::readConfigDetailed(int fd, MutableMemoryView buffer, Syntax syntax) noexcept {
 	auto const capacity = std::min<size_t>(buffer.size(), MaxConfigSize);
 	size_t bytesRead = 0;
 	while (true) {
@@ -144,10 +160,10 @@ auto kvic::readConfig(int fd, MutableMemoryView buffer, Syntax syntax) noexcept 
 				continue;
 			}
 			if (nbProbed < 0) {
-				return makeErrno("read");
+				return ioError(makeErrno("read"));
 			}
 			if (nbProbed > 0) {
-				return makeConfigError(ConfigError::BufferTooSmall, "readConfig");
+				return ioError(makeConfigError(ConfigError::BufferTooSmall, "readConfig"));
 			}
 			break;
 		}
@@ -159,7 +175,7 @@ auto kvic::readConfig(int fd, MutableMemoryView buffer, Syntax syntax) noexcept 
 				continue;
 			}
 
-			return makeErrno("read");
+			return ioError(makeErrno("read"));
 		}
 
 		if (nbRead == 0) {
@@ -172,5 +188,37 @@ auto kvic::readConfig(int fd, MutableMemoryView buffer, Syntax syntax) noexcept 
 	auto const text = StringView{reinterpret_cast<char const*>(buffer.dataAddress()),
 								 static_cast<StringView::size_type>(bytesRead)};
 
-	return parseConfig(text, syntax);
+	return parseConfigDetailed(text, syntax);
+}
+
+kvic::Result<ConfigFile>
+kvic::parseConfigFile(StringView fileName, Syntax syntax) noexcept {
+	return parseConfigFileDetailed(fileName, syntax).mapError(cause);
+}
+
+
+kvic::Result<ConfigFile>
+kvic::parseConfigFile(int fd, Syntax syntax) noexcept {
+	return parseConfigFileDetailed(fd, syntax).mapError(cause);
+}
+
+
+kvic::Result<Config>
+kvic::readConfig(int fd, MutableMemoryView buffer, Syntax syntax) noexcept {
+	return readConfigDetailed(fd, buffer, syntax).mapError(cause);
+}
+
+DetailedResult<ConfigFile>
+kvic::parseConfigFileDetailed(char const* fileName, Syntax syntax) noexcept {
+	auto checked = makeStringView(fileName);
+	if (!checked) {
+		return ioError(checked.moveError());
+	}
+	return parseConfigFileDetailed(*checked, syntax);
+}
+
+
+kvic::Result<ConfigFile>
+kvic::parseConfigFile(char const* fileName, Syntax syntax) noexcept {
+	return parseConfigFileDetailed(fileName, syntax).mapError(cause);
 }

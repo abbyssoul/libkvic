@@ -18,6 +18,8 @@
 #include <solace/errorDomain.hpp>
 #include <solace/string.hpp>
 
+#include <cstring>
+
 
 using namespace kvic;
 using Solace::none;
@@ -39,6 +41,9 @@ struct ConfigErrorDomain final : public Solace::ErrorDomain {
 	static StringLiteral codeToMessage(ConfigError code) noexcept {
 		switch (code) {
 		case ConfigError::MissingSeparator:	return "record has no key-value separator";
+		case ConfigError::EmptyKey: return "empty key";
+		case ConfigError::DuplicateKey: return "duplicate key";
+		case ConfigError::IndexFull: return "config index is full";
 		case ConfigError::NoSuchKey:		return "no such key";
 		case ConfigError::BufferTooSmall:	return "config does not fit into the buffer";
 		}
@@ -52,61 +57,74 @@ ConfigErrorDomain configErrorDomain{};
 auto const configErrorDomainRegistration = Solace::registerErrorDomain(ErrorCategory, configErrorDomain);
 
 
-/// Offset of the separator in the text. An empty separator is never found.
-Optional<StringView::size_type>
-find(StringView text, StringView separator) noexcept {
-	if (separator.empty()) {
-		return none;
+enum class RecordKind { Ignored, Entry, EmptyKey, Malformed };
+
+struct Record {
+	RecordKind kind{RecordKind::Ignored};
+	Entry	   entry;
+	StringView rest;
+};
+
+
+/// Consume exactly one physical record. Empty separators never match.
+Record
+nextRecord(StringView text, Syntax const& syntax) noexcept {
+	auto const recordEnd = text.indexOf(syntax.recordsSeparator);
+	auto const record	 = recordEnd ? text.substring(0, *recordEnd) : text;
+	auto const rest		 = recordEnd ? text.substring(*recordEnd + syntax.recordsSeparator.size()) : StringView{};
+
+	auto const commentStart = record.indexOf(syntax.commentLineSeparator);
+	auto const content		= commentStart ? record.substring(0, *commentStart) : record;
+	if (content.trim().empty()) {
+		return {RecordKind::Ignored, {}, rest};
 	}
 
-	return text.indexOf(separator);
+	auto const separator = content.indexOf(syntax.keyValueSeparator);
+	if (!separator) {
+		return {RecordKind::Malformed, {}, rest};
+	}
+	auto const key = content.substring(0, *separator).trim();
+	if (key.empty()) {
+		return {RecordKind::EmptyKey, {}, rest};
+	}
+
+	auto const value = content.substring(*separator + syntax.keyValueSeparator.size()).trim();
+	return {RecordKind::Entry, {key, value}, rest};
 }
 
 
-/// What the next record of a text is.
-enum class RecordKind {
-	End,  ///< There are no more records.
-	Entry,  ///< A key-value record.
-	Malformed,  ///< A record without a key-value separator.
-};
+using Slots = Solace::ArrayView<Entry>;
 
-struct Record {
-	RecordKind	kind{RecordKind::End};
-	Entry		entry;
-	StringView	rest;  ///< The text after the record.
-};
-
-
-/// Find the next key-value record, skipping empty and comment-only records and records with an empty key.
-Record
-nextRecord(StringView text, Syntax const& syntax) noexcept {
-	while (!text.empty()) {
-		auto const recordEnd = find(text, syntax.recordsSeparator);
-		auto const record = recordEnd ? text.substring(0, *recordEnd) : text;
-		text = recordEnd ? text.substring(*recordEnd + syntax.recordsSeparator.size()) : StringView{};
-
-		// A comment runs from its separator to the end of the record.
-		auto const commentStart = find(record, syntax.commentLineSeparator);
-		auto const content = commentStart ? record.substring(0, *commentStart) : record;
-		if (content.trim().empty()) {
-			continue;
-		}
-
-		auto const separator = find(content, syntax.keyValueSeparator);
-		if (!separator) {
-			return {RecordKind::Malformed, Entry{}, text};
-		}
-
-		auto const key = content.substring(0, *separator).trim();
-		if (key.empty()) {
-			continue;
-		}
-
-		auto const value = content.substring(*separator + syntax.keyValueSeparator.size()).trim();
-		return {RecordKind::Entry, Entry{key, value}, text};
+/// Stop at a matching key or the first vacant slot. Even a full table has a bounded miss.
+Optional<Slots::size_type>
+findSlot(Slots slots, StringView key) noexcept {
+	if (slots.empty() || key.empty()) {
+		return none;
 	}
+	auto i = static_cast<Slots::size_type>(key.hashCode() % slots.size());
+	for (auto remaining = slots.size(); remaining > 0; --remaining) {
+		if (slots[i].key.empty() || slots[i].key == key) {
+			return Optional<Slots::size_type>{i};
+		}
+		if (++i == slots.size()) {
+			i = 0;
+		}
+	}
+	return none;
+}
 
-	return {RecordKind::End, Entry{}, StringView{}};
+DetailedResult<Config>
+parseChecked(Result<StringView> text, Syntax syntax) noexcept {
+	if (!text) {
+		return Diagnostic{text.moveError(), none};
+	}
+	return parseConfigDetailed(*text, syntax);
+}
+
+
+Error
+cause(Diagnostic error) noexcept {
+	return error.cause;
 }
 
 }  // anonymous namespace
@@ -115,6 +133,28 @@ nextRecord(StringView text, Syntax const& syntax) noexcept {
 Error
 kvic::makeConfigError(ConfigError code, StringView tag) noexcept {
 	return Error{ErrorCategory, static_cast<int>(code), tag};
+}
+
+
+Result<Syntax>
+Syntax::copyTo(Solace::MutableMemoryView storage) const noexcept {
+	auto const required =
+		static_cast<std::size_t>(keyValueSeparator.size()) + recordsSeparator.size() + commentLineSeparator.size();
+	if (storage.size() < required) {
+		return makeConfigError(ConfigError::BufferTooSmall, "Syntax::copyTo");
+	}
+
+	auto	   dest = static_cast<char*>(storage.dataAddress());
+	auto const copy = [&dest](StringView source) {
+		if (source.empty()) {
+			return StringView{};
+		}
+		auto const view = StringView{dest, source.size()};
+		std::memcpy(dest, source.data(), source.size());
+		dest += source.size();
+		return view;
+	};
+	return Syntax{copy(keyValueSeparator), copy(recordsSeparator), copy(commentLineSeparator), validation};
 }
 
 
@@ -129,24 +169,44 @@ Config::Iterator::Iterator(StringView text, Syntax syntax) noexcept
 
 Config::Iterator&
 Config::Iterator::operator++ () noexcept {
-	auto const record = nextRecord(_rest, _syntax);
-	// A config is validated when parsed, so a malformed record is not expected here.
-	_atEnd = (record.kind != RecordKind::Entry);
-	_entry = _atEnd ? Entry{} : record.entry;
-	_rest = record.rest;
-
+	while (!_rest.empty()) {
+		auto const record = nextRecord(_rest, _syntax);
+		_rest			  = record.rest;
+		if (record.kind == RecordKind::Entry) {
+			_entry = record.entry;
+			return *this;
+		}
+	}
+	_atEnd = true;
+	_entry = {};
 	return *this;
 }
 
 
-Solace::uint32
-Config::size() const noexcept {
-	Solace::uint32 count = 0;
-	for (auto i = begin(); i != end(); ++i) {
-		count += 1;
+Result<ConfigIndex>
+Config::index(Slots slots) const noexcept {
+	for (auto& slot : slots) {
+		slot = {};
+	}
+	for (auto const entry : *this) {
+		auto const slot = findSlot(slots, entry.key);
+		if (!slot) {
+			return makeConfigError(ConfigError::IndexFull, "Config::index");
+		}
+		slots[*slot] = entry;
 	}
 
-	return count;
+	return ConfigIndex{slots};
+}
+
+
+Optional<StringView>
+ConfigIndex::get(StringView key) const noexcept {
+	auto const slot = findSlot(_slots, key);
+	if (!slot || _slots[*slot].key.empty()) {
+		return none;
+	}
+	return Optional<StringView>{_slots[*slot].value};
 }
 
 
@@ -163,16 +223,64 @@ Config::get(StringView key) const noexcept {
 }
 
 
+DetailedResult<Config>
+kvic::parseConfigDetailed(StringView text, Syntax syntax) noexcept {
+	Solace::uint32 count = 0;
+	Solace::uint32 index = 0;
+	auto		   rest	 = text;
+	while (!rest.empty()) {
+		auto const offset  = static_cast<Solace::uint32>(text.size() - rest.size());
+		auto const failure = [index, offset](ConfigError code) {
+			return Diagnostic{makeConfigError(code, "parseConfig"), RecordPosition{index, offset}};
+		};
+		auto const record = nextRecord(rest, syntax);
+		if (record.kind == RecordKind::Malformed) {
+			return failure(ConfigError::MissingSeparator);
+		}
+		if (syntax.validation == Validation::Strict) {
+			if (record.kind == RecordKind::EmptyKey) {
+				return failure(ConfigError::EmptyKey);
+			}
+			// Only strict validation needs to recheck the prefix. It needs no scratch storage.
+			if (record.kind == RecordKind::Entry && count != 0 &&
+				Config{text.substring(0, offset), syntax, count}.has(record.entry.key)) {
+				return failure(ConfigError::DuplicateKey);
+			}
+		}
+		if (record.kind == RecordKind::Entry) {
+			++count;
+		}
+		++index;
+		rest = record.rest;
+	}
+
+	return Config{text, syntax, count};
+}
+
+
 Result<Config>
 kvic::parseConfig(StringView text, Syntax syntax) noexcept {
-	auto record = nextRecord(text, syntax);
-	while (record.kind == RecordKind::Entry) {
-		record = nextRecord(record.rest, syntax);
-	}
+	return parseConfigDetailed(text, syntax).mapError(cause);
+}
 
-	if (record.kind == RecordKind::Malformed) {
-		return makeConfigError(ConfigError::MissingSeparator, "parseConfig");
-	}
+DetailedResult<Config>
+kvic::parseConfigDetailed(char const* text, Syntax syntax) noexcept {
+	return parseChecked(Solace::makeStringView(text), syntax);
+}
 
-	return Config{text, syntax};
+
+Result<Config>
+kvic::parseConfig(char const* text, Syntax syntax) noexcept {
+	return parseConfigDetailed(text, syntax).mapError(cause);
+}
+
+DetailedResult<Config>
+kvic::parseConfigDetailed(Solace::MemoryView text, Syntax syntax) noexcept {
+	return parseChecked(Solace::makeStringView(text), syntax);
+}
+
+
+Result<Config>
+kvic::parseConfig(Solace::MemoryView text, Syntax syntax) noexcept {
+	return parseConfigDetailed(text, syntax).mapError(cause);
 }

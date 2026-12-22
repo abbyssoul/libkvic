@@ -3,9 +3,12 @@ set(TEST_SOURCE_FILES
         ci/teamcity_gtest.cpp
         main_gtest.cpp
         test_parser.cpp
-        test_fileParser.cpp
         test_noAllocation.cpp
     )
+
+if(KVIC_WITH_POSIX)
+    list(APPEND TEST_SOURCE_FILES test_fileParser.cpp)
+endif()
 
 find_package(GTest REQUIRED)
 

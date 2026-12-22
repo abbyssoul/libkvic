@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <type_traits>
 
 using namespace kvic;
@@ -192,6 +193,133 @@ TEST(Parser, config_is_a_trivially_copyable_view) {
 	static_assert(std::is_trivially_copyable_v<Config>);
 	static_assert(std::is_trivially_copyable_v<Config::Iterator>);
 	static_assert(std::is_trivially_copyable_v<Entry>);
+#if KVIC_HAS_POSIX
 	static_assert(!std::is_copy_constructible_v<ConfigFile>);
 	static_assert(std::is_nothrow_move_constructible_v<ConfigFile>);
+#endif
+}
+
+
+TEST(Parser, retainedEntrySurvivesIncrementAndCopiesAdvanceIndependently) {
+	auto const parsed = parseConfig("one: 1\ntwo: 2");
+	ASSERT_TRUE(parsed.isOk());
+	auto		it		 = (*parsed).begin();
+	auto		copy	 = it;
+	auto const& retained = *it;
+	auto		previous = it++;
+	EXPECT_EQ(Solace::StringView{"one"}, retained.key);
+	EXPECT_EQ(Solace::StringView{"one"}, previous->key);
+	EXPECT_EQ(Solace::StringView{"1"}, copy->value);
+	EXPECT_EQ(Solace::StringView{"two"}, it->key);
+	EXPECT_EQ(++copy, it);
+	EXPECT_EQ(++it, (*parsed).end());
+	EXPECT_EQ(Solace::StringView{"one"}, retained.key);
+}
+
+
+TEST(Parser, temporaryAndPostfixDereferencesProduceValues) {
+	using Iterator = Config::Iterator;
+#if __cplusplus >= 202002L
+	static_assert(std::input_iterator<Iterator>);
+	static_assert(!std::forward_iterator<Iterator>);
+#endif
+	static_assert(std::is_same_v<std::iterator_traits<Iterator>::iterator_category, std::input_iterator_tag>);
+	static_assert(std::is_same_v<decltype(*Iterator{}), Entry>);
+	auto const parsed = parseConfig("one: 1\ntwo: 2");
+	ASSERT_TRUE(parsed.isOk());
+	auto const& first  = *(*parsed).begin();
+	auto		it	   = (*parsed).begin();
+	auto const& before = *it++;
+	EXPECT_EQ(Solace::StringView{"one"}, first.key);
+	EXPECT_EQ(Solace::StringView{"1"}, before.value);
+	EXPECT_EQ(Solace::StringView{"two"}, it->key);
+}
+
+
+TEST(Parser, copiesTransientSeparatorsIntoCallerStorage) {
+	char	   backing[5];
+	auto const copied = [&backing] {
+		char separator[] = "=>";
+		return Syntax{separator, "||", "#"}.copyTo(Solace::wrapMemory(backing));
+	}();
+	ASSERT_TRUE(copied.isOk());
+	auto const parsed = parseConfig("key=>one||other=>two#ignored", *copied);
+	ASSERT_TRUE(parsed.isOk());
+	EXPECT_EQ(Solace::StringView{"two"}, (*parsed).get("other"));
+	EXPECT_EQ(backing, (*parsed).syntax().keyValueSeparator.data());
+	char small[4] = {};
+	EXPECT_TRUE((*copied).copyTo(Solace::wrapMemory(small)).isError());
+	EXPECT_EQ('\0', small[0]);
+}
+
+
+TEST(Parser, strictModeCountsBlankAndCommentRecordsInDiagnostics) {
+	auto const syntax	 = Syntax{"=", "||", "#", Validation::Strict};
+	auto const duplicate = parseConfigDetailed("#h||||x=1|| x =2", syntax);
+	ASSERT_TRUE(duplicate.isError());
+	auto const& error = duplicate.getError();
+	EXPECT_EQ(static_cast<int>(ConfigError::DuplicateKey), error.cause.value());
+	ASSERT_TRUE(error.position.isSome());
+	EXPECT_EQ(3U, (*error.position).recordIndex);
+	EXPECT_EQ(11U, (*error.position).byteOffset);
+
+	auto const empty = parseConfigDetailed("key=a|| =empty", syntax);
+	ASSERT_TRUE(empty.isError());
+	EXPECT_EQ(static_cast<int>(ConfigError::EmptyKey), empty.getError().cause.value());
+	EXPECT_EQ(7U, (*empty.getError().position).byteOffset);
+	EXPECT_TRUE(parseConfig("key=a||key=b", syntax).isError());
+	EXPECT_TRUE(parseConfig("x=1||X=2||y=", syntax).isOk());
+
+	auto const malformed = parseConfigDetailed("a: 1\r\n;note\nwrong");
+	ASSERT_TRUE(malformed.isError());
+	EXPECT_EQ(static_cast<int>(ConfigError::MissingSeparator), malformed.getError().cause.value());
+	EXPECT_EQ(2U, (*malformed.getError().position).recordIndex);
+	EXPECT_EQ(12U, (*malformed.getError().position).byteOffset);
+}
+
+
+TEST(Parser, permissiveSyntaxKeepsLastValueAndAllowsDisablingComments) {
+	auto const config = parseConfig(" : skip\nk: one\nk: two;end");
+	ASSERT_TRUE(config.isOk());
+	EXPECT_EQ(2U, (*config).size());
+	EXPECT_EQ(Solace::StringView{"two"}, (*config).get("k"));
+	auto const literal = parseConfig("k: two;end", Syntax{":", "\n", ""});
+	ASSERT_TRUE(literal.isOk());
+	EXPECT_EQ(Solace::StringView{"two;end"}, (*literal).get("k"));
+}
+
+
+TEST(Parser, indexHandlesFullTableCollisionsAndLastWins) {
+	// With two slots, "a" and "c" have the same initial bucket.
+	auto const config = parseConfig("a: old\nc: value\na: new");
+	ASSERT_TRUE(config.isOk());
+	Entry	   slots[2] = {{"stale", "data"}, {}};
+	auto const index	= (*config).index(slots);
+	ASSERT_TRUE(index.isOk());
+	EXPECT_EQ((*config).get("a"), (*index).get("a"));
+	EXPECT_EQ(Solace::StringView{"value"}, (*index).get("c"));
+	EXPECT_TRUE((*index).get("e").isNone());
+	EXPECT_TRUE((*index).get("").isNone());
+	EXPECT_EQ(3U, (*config).size());
+
+	Entry	   small[1];
+	auto const failure = (*config).index(small);
+	ASSERT_TRUE(failure.isError());
+	EXPECT_EQ(static_cast<int>(ConfigError::IndexFull), failure.getError().value());
+	EXPECT_TRUE((*config).index({}).isError());
+	EXPECT_TRUE(Config{}.index({}).isOk());
+}
+
+
+TEST(Parser, nativeInputLengthsAreCheckedBeforeNarrowing) {
+	static char text[Solace::StringView::MaxSize + 3];
+	std::fill_n(text, sizeof(text), 'a');
+	text[1] = ':';
+	for (std::size_t size = Solace::StringView::MaxSize; size <= Solace::StringView::MaxSize + 2; ++size) {
+		text[size]		= '\0';
+		auto const fits = size == Solace::StringView::MaxSize;
+		EXPECT_EQ(fits, parseConfig(text).isOk());
+		EXPECT_EQ(fits, parseConfig(Solace::MemoryView{text, size}).isOk());
+		text[size] = 'a';
+	}
 }
