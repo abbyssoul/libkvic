@@ -111,6 +111,7 @@ class LibkvicConan(ConanFile):
         tc.variables["KVIC_VERSION"] = str(self.version)
         tc.cache_variables["PKG_CONFIG"] = False
         tc.cache_variables["KVIC_BUILD_TESTS"] = self._with_tests
+        tc.variables["KVIC_BUILD_TESTS"] = self._with_tests
         tc.cache_variables["KVIC_BUILD_EXAMPLES"] = self._with_tests
         tc.generate()
 
