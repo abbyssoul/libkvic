@@ -219,10 +219,8 @@ TEST(Parser, retainedEntrySurvivesIncrementAndCopiesAdvanceIndependently) {
 
 TEST(Parser, temporaryAndPostfixDereferencesProduceValues) {
 	using Iterator = Config::Iterator;
-#if __cplusplus >= 202002L
-	static_assert(std::input_iterator<Iterator>);
-	static_assert(!std::forward_iterator<Iterator>);
-#endif
+	static_assert(std::forward_iterator<Iterator>);
+	static_assert(std::ranges::forward_range<Config>);
 	static_assert(std::is_same_v<std::iterator_traits<Iterator>::iterator_category, std::input_iterator_tag>);
 	static_assert(std::is_same_v<decltype(*Iterator{}), Entry>);
 	auto const parsed = parseConfig("one: 1\ntwo: 2");
@@ -322,4 +320,27 @@ TEST(Parser, nativeInputLengthsAreCheckedBeforeNarrowing) {
 		EXPECT_EQ(fits, parseConfig(Solace::MemoryView{text, size}).isOk());
 		text[size] = 'a';
 	}
+}
+
+
+static_assert(std::forward_iterator<Config::Iterator>);
+static_assert(std::ranges::forward_range<Config>);
+
+
+TEST(Parser, indexSupportsHasAndTypedGetAs) {
+	auto const config = parseConfig("port: 5640\nflag: yes\nbad: xyz");
+	ASSERT_TRUE(config.isOk());
+	Entry	   slots[8]{};
+	auto const index = (*config).index(slots);
+	ASSERT_TRUE(index.isOk());
+
+	EXPECT_TRUE((*index).has("port"));
+	EXPECT_FALSE((*index).has("missing"));
+	EXPECT_EQ(5640U, (*index).getAs<Solace::uint16>("port").unwrap());
+	EXPECT_TRUE((*index).getAs<bool>("flag").unwrap());
+
+	auto const missing = (*index).getAs<Solace::uint16>("missing");
+	ASSERT_TRUE(missing.isError());
+	EXPECT_EQ(static_cast<int>(ConfigError::NoSuchKey), missing.getError().value());
+	EXPECT_TRUE((*index).getAs<Solace::uint16>("bad").isError());
 }

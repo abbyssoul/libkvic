@@ -4,7 +4,7 @@ if(KVIC_WITH_POSIX)
 else()
     target_compile_definitions(${PROJECT_NAME} PUBLIC KVIC_NO_POSIX)
 endif()
-target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
+target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_23)
 target_include_directories(${PROJECT_NAME} PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)

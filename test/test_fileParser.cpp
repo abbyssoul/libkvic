@@ -291,3 +291,23 @@ TEST(FileParser, oversizedNativePathIsAnError) {
 	auto const path = std::string(Solace::StringView::MaxSize + 1, 'x');
 	EXPECT_TRUE(parseConfigFile(path.c_str()).isError());
 }
+
+
+TEST(FileParser, configFileForwardsSizeEmptyAndIndex) {
+	auto const emptyFile = TempFile{""};
+	auto const emptyCfg	 = parseConfigFile(emptyFile.path);
+	ASSERT_TRUE(emptyCfg.isOk());
+	EXPECT_TRUE((*emptyCfg).empty());
+	EXPECT_EQ(0U, (*emptyCfg).size());
+
+	auto const file	  = TempFile{"threads: 8\nname: demo\n"};
+	auto const mapped = parseConfigFile(file.path);
+	ASSERT_TRUE(mapped.isOk());
+	EXPECT_FALSE((*mapped).empty());
+	EXPECT_EQ(2U, (*mapped).size());
+
+	Entry	   slots[4]{};
+	auto const index = (*mapped).index(slots);
+	ASSERT_TRUE(index.isOk());
+	EXPECT_EQ(8U, (*index).getAs<Solace::uint32>("threads").unwrap());
+}

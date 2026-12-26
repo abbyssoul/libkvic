@@ -2,14 +2,14 @@
 ---
 [![CI][ci-shield]][ci-link]
 
-[c++-standard-shield]: https://img.shields.io/badge/c%2B%2B-17/20/23-blue.svg
+[c++-standard-shield]: https://img.shields.io/badge/c%2B%2B-23-blue.svg
 [c++-standard-link]: https://en.wikipedia.org/wiki/C%2B%2B#Standardization
 [ci-shield]: https://github.com/abbyssoul/libkvic/actions/workflows/ci.yml/badge.svg
 [ci-link]: https://github.com/abbyssoul/libkvic/actions/workflows/ci.yml
 [license-shield]: https://img.shields.io/badge/License-Apache%202.0-blue.svg
 [license-link]: https://opensource.org/licenses/Apache-2.0
 
-libkvic validates small, read-only key-value configurations in place. It uses C++17 and allocates no
+libkvic validates small, read-only key-value configurations in place. It uses C++23 and allocates no
 heap memory. A `Config` borrows the input. Each `Entry` contains two views into those same bytes.
 [libsolace](https://github.com/abbyssoul/libsolace) supplies the views and result types.
 KVIC and [libclime](https://github.com/abbyssoul/libclime) share
@@ -63,12 +63,12 @@ main() {
 
 Validation counts records, so `size()` and `empty()` are constant time. Normal lookups scan the text.
 For many lookups, declare `kvic::Entry slots[64]{};` and call `auto const index = config.index(slots);`.
-After checking the result, use `(*index).get("threads")`. Building the table traverses the config once.
+After checking the result, use `(*index).get("threads")`, `has("threads")` or `getAs<T>("threads")`. Building the table traverses the config once.
 Lookup probes consecutive slots on collisions. Leave spare slots for faster misses. Each distinct key
 needs one slot and later occurrences update it. Insufficient space returns `ConfigError::IndexFull`.
 Treat the slots as scratch space on failure and keep them unchanged while using a successful index.
 
-An input iterator returns an `Entry` by value. Advancing the iterator leaves previously returned entries intact.
+A forward iterator returns an `Entry` by value (`Config` models `std::ranges::forward_range`). Advancing the iterator leaves previously returned entries intact.
 The arrow proxy lasts through the expression. Keep the underlying text readable and unchanged while using any
 config, iterator, index, entry or value. Copy values explicitly to keep them longer.
 
@@ -96,7 +96,7 @@ discarded. Rewind or reopen a seekable input before retrying.
 
 ## Build and test
 
-Use Git, CMake, Ninja, Make, a C++17 or newer compiler and Conan 2. Run `conan profile detect` once
+Use Git, CMake, Ninja, Make, a C++23 or newer compiler and Conan 2. Run `conan profile detect` once
 if you have no default profile.
 
 ```sh
@@ -109,10 +109,9 @@ conan create . --build=missing
 conan inspect . --format=json
 ```
 
-The dependency script pins libsolace 0.5.1 and a libtextparse revision. For sibling working trees use
+The dependency script pins libsolace and a libtextparse revision. For sibling working trees use
 `DEPS_SOURCE=.. bash ci/export-deps.sh` after each change. Make refreshes the Conan graph before building.
-Use `make test CPPSTD=20` or `CPPSTD=23` to change language mode. `make codecheck` uses cpplint 1.6.1
-and Cppcheck 2.23.0. `make doc` uses Doxygen.
+`make codecheck` uses cpplint 1.6.1 and Cppcheck 2.23.0. `make doc` uses Doxygen.
 
 The portable parser can be built with `-DKVIC_WITH_POSIX=OFF`. On Windows only the portable parser
 is enabled and support is experimental. Check `KVIC_HAS_POSIX` before using the mapping and stream APIs.

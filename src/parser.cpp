@@ -18,7 +18,9 @@
 #include <solace/errorDomain.hpp>
 #include <solace/string.hpp>
 
+#include <algorithm>
 #include <cstring>
+#include <utility>  // std::to_underlying
 
 
 using namespace kvic;
@@ -132,7 +134,7 @@ cause(Diagnostic error) noexcept {
 
 Error
 kvic::makeConfigError(ConfigError code, StringView tag) noexcept {
-	return Error{ErrorCategory, static_cast<int>(code), tag};
+	return Error{ErrorCategory, std::to_underlying(code), tag};
 }
 
 
@@ -185,9 +187,7 @@ Config::Iterator::operator++ () noexcept {
 
 Result<ConfigIndex>
 Config::index(Slots slots) const noexcept {
-	for (auto& slot : slots) {
-		slot = {};
-	}
+	std::ranges::fill(slots, Entry{});
 	for (auto const entry : *this) {
 		auto const slot = findSlot(slots, entry.key);
 		if (!slot) {
@@ -207,6 +207,12 @@ ConfigIndex::get(StringView key) const noexcept {
 		return none;
 	}
 	return Optional<StringView>{_slots[*slot].value};
+}
+
+
+bool
+Config::has(StringView key) const noexcept {
+	return std::ranges::any_of(*this, [key](Entry entry) noexcept { return entry.key == key; });
 }
 
 

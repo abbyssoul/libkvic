@@ -126,7 +126,20 @@ struct Entry {
 /// A lookup table borrowing both the config text and caller-owned slots.
 class ConfigIndex {
 public:
+	[[nodiscard]] bool has(Solace::StringView key) const noexcept { return get(key).isSome(); }
+
 	[[nodiscard]] Solace::Optional<Solace::StringView> get(Solace::StringView key) const noexcept;
+
+	template <textparse::Parsable T>
+	[[nodiscard]]
+	Result<T> getAs(Solace::StringView key) const noexcept {
+		auto const value = get(key);
+		if (!value) {
+			return makeConfigError(ConfigError::NoSuchKey, key);
+		}
+
+		return textparse::parse<T>(*value);
+	}
 
 private:
 	friend class Config;
@@ -143,12 +156,13 @@ private:
  */
 class Config {
 public:
-	/// Input iterator returning independent entry values in record order.
+	/// Forward iterator (returning independent Entry values in record order).
 	class Iterator {
 	public:
+		using iterator_concept	= std::forward_iterator_tag;
 		using iterator_category = std::input_iterator_tag;
-		using value_type = Entry;
-		using difference_type = std::ptrdiff_t;
+		using value_type		= Entry;
+		using difference_type	= std::ptrdiff_t;
 		using reference			= Entry;
 
 		struct ArrowProxy {
@@ -173,7 +187,6 @@ public:
 		bool operator== (Iterator const& rhs) const noexcept {
 			return _atEnd == rhs._atEnd && (_atEnd || _entry.key.data() == rhs._entry.key.data());
 		}
-		bool operator!= (Iterator const& rhs) const noexcept { return !(*this == rhs); }
 
 	private:
 		Solace::StringView _rest;
@@ -208,7 +221,7 @@ public:
 	}
 
 	[[nodiscard]]
-	bool has(Solace::StringView key) const noexcept { return get(key).isSome(); }
+	bool has(Solace::StringView key) const noexcept;
 
 	/// Value of the last record with the given key.
 	[[nodiscard]]
@@ -218,7 +231,7 @@ public:
 	 * Value of the last record with the given key, converted to T with textparse::parse<T>.
 	 * @return The value, ConfigError::NoSuchKey if there is no such key, or the textparse error.
 	 */
-	template <typename T>
+	template <textparse::Parsable T>
 	[[nodiscard]]
 	Result<T> getAs(Solace::StringView key) const noexcept {
 		auto const value = get(key);
@@ -293,12 +306,21 @@ public:
 	Config::Iterator end() const noexcept { return _config.end(); }
 
 	[[nodiscard]]
+	constexpr Solace::uint32 size() const noexcept { return _config.size(); }
+
+	[[nodiscard]]
+	constexpr bool empty() const noexcept { return _config.empty(); }
+
+	[[nodiscard]]
+	Result<ConfigIndex> index(Solace::ArrayView<Entry> slots) const noexcept { return _config.index(slots); }
+
+	[[nodiscard]]
 	bool has(Solace::StringView key) const noexcept { return _config.has(key); }
 
 	[[nodiscard]]
 	Solace::Optional<Solace::StringView> get(Solace::StringView key) const noexcept { return _config.get(key); }
 
-	template <typename T>
+	template <textparse::Parsable T>
 	[[nodiscard]]
 	Result<T> getAs(Solace::StringView key) const noexcept { return _config.getAs<T>(key); }
 
