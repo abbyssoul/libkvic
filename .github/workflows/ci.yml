@@ -25,8 +25,9 @@ jobs:
           - { name: Linux x86_64 GCC,    runner: ubuntu-24.04,     cc: gcc,   cxx: g++ }
           - { name: Linux x86_64 Clang,  runner: ubuntu-24.04,     cc: clang, cxx: clang++ }
           - { name: Linux arm64 GCC,     runner: ubuntu-24.04-arm, cc: gcc,   cxx: g++ }
-          - { name: macOS arm64,         runner: macos-15 }
-          - { name: macOS x86_64,        runner: macos-15-intel }
+          # Apple's libc++ has std::from_chars for floating point since macOS 26
+          - { name: macOS arm64,         runner: macos-26 }
+          - { name: macOS x86_64,        runner: macos-26-intel }
           - { name: Windows x86_64 MSVC, runner: windows-2025,     experimental: true }
           - { name: Windows arm64 MSVC,  runner: windows-11-arm,   experimental: true }
         build_type: [Release, Debug]
@@ -36,7 +37,7 @@ jobs:
           - config: { name: Linux x86_64 GCC, runner: ubuntu-24.04, cc: gcc, cxx: g++ }
             build_type: Release
             shared: true
-          - config: { name: macOS arm64, runner: macos-15 }
+          - config: { name: macOS arm64, runner: macos-26 }
             build_type: Release
             shared: true
           - config: { name: Windows x86_64 MSVC, runner: windows-2025, experimental: true }
